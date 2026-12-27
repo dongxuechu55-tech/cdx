@@ -1,0 +1,237 @@
+--!strict
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+local HerdSpawn = Remotes:WaitForChild("HerdSpawn") :: RemoteEvent
+local HerdKill = Remotes:WaitForChild("HerdKill") :: RemoteEvent
+local SantaFlight = Remotes:WaitForChild("SantaFlight") :: RemoteEvent
+local EggState = Remotes:WaitForChild("EggState") :: RemoteEvent
+local HerdWatch = Remotes:WaitForChild("HerdWatch") :: RemoteEvent
+local HerdList = Remotes:WaitForChild("HerdList") :: RemoteFunction
+local ShotFx = Remotes:WaitForChild("ShotFx") :: RemoteEvent
+local HerdShoot = Remotes:WaitForChild("HerdShoot") :: RemoteEvent
+
+-- 1. 加载 Obsidian-Modded UI
+local repo = "https://raw.githubusercontent.com/oicx7154/Obisidian-Modded-/main/"
+local req = (request or (syn and syn.request) or (http and http.request)) :: any
+
+local okUi, Library = pcall(function()
+	local resp = req({ Url = repo .. "Obsidian.lua", Method = "GET" })
+	local body = type(resp) == "table" and (resp.Body or resp.body) or nil
+	assert(type(body) == "string" and #body > 0, "Failed to fetch Obsidian.lua")
+	local fn = loadstring(body)
+	assert(type(fn) == "function", "Failed to compile Obsidian.lua")
+	return fn()
+end)
+
+if not okUi or not Library then
+	warn("[HerdScript] Obsidian UI 加载失败，已回退为纯后台运行")
+end
+
+-- 2. 抓包驱动配置
+local Config = {
+	Enabled = true,
+	Stages = { 1, 2, 3, 4, 5 },
+	WeaponSlot = "1",
+	ShotInterval = 0.15,
+	RetrySameIdAfter = 1.2,
+	OnlyMyUserId = false,
+	PriorityMutations = { Peppermint = true, Gold = true },
+	StageFallbackPos = {
+		[1] = Vector3.new(0, -19, 0),
+		[2] = Vector3.new(0, -18, 0),
+		[3] = Vector3.new(0, -17, 0),
+		[4] = Vector3.new(0, -16, 0),
+		[5] = Vector3.new(0, -15, 0),
+	},
+}
+
+local Cache: { [number]: any } = {}
+local Queue: { number } = {}
+local LastShotAt: { [number]: number } = {}
+local DeadIds: { [number]: boolean } = {}
+local ShotCount = 0
+local KillCount = 0
+
+local function enqueue(id: any)
+	local numId = tonumber(id)
+	if not numId or DeadIds[numId] then
+		return
+	end
+	for _, existing in ipairs(Queue) do
+		if existing == numId then
+			return
+		end
+	end
+	table.insert(Queue, numId)
+end
+
+local function getFallbackPos(entry: any): Vector3
+	local stage = (type(entry) == "table" and tonumber(entry.Stage)) or 1
+	return Config.StageFallbackPos[stage] or Vector3.new(0, -15, 0)
+end
+
+local function canShoot(id: number, entry: any): boolean
+	if DeadIds[id] then
+		return false
+	end
+	if Config.OnlyMyUserId and type(entry) == "table" and entry.Only ~= nil and entry.Only ~= LocalPlayer.UserId then
+		return false
+	end
+	local last = LastShotAt[id]
+	if last and (os.clock() - last) < Config.RetrySameIdAfter then
+		return false
+	end
+	return true
+end
+
+local function sendShoot(id: number)
+	local entry = Cache[id]
+	if not canShoot(id, entry) then
+		return
+	end
+	LastShotAt[id] = os.clock()
+	ShotCount += 1
+
+	local pos = getFallbackPos(entry)
+	ShotFx:FireServer(pos)
+	HerdShoot:FireServer(id, true, Config.WeaponSlot)
+end
+
+local function syncStageList()
+	HerdWatch:FireServer(Config.Stages)
+	for _, stage in ipairs(Config.Stages) do
+		local ok, list = pcall(function()
+			return HerdList:InvokeServer(stage)
+		end)
+		if ok and type(list) == "table" then
+			for k, v in pairs(list) do
+				local id = tonumber(k) or (type(v) == "table" and tonumber(v.Id))
+				if id then
+					Cache[id] = v
+					enqueue(id)
+				end
+			end
+		end
+	end
+end
+
+-- 3. 构建 Obsidian 面板
+local StatusLabel: any = nil
+local function updateStatus()
+	if StatusLabel and StatusLabel.Set then
+		StatusLabel:Set(string.format("队列: %d | 已发包: %d | 击杀同步: %d", #Queue, ShotCount, KillCount))
+	end
+end
+
+if Library and Library.CreateWindow then
+	local okWin, Window = pcall(function()
+		return Library:CreateWindow({
+			Title = "Herd Capture Runner",
+			Footer = "ReplicatedStorage.Remotes",
+			ToggleKey = Enum.KeyCode.RightShift,
+		})
+	end)
+
+	if okWin and Window and Window.AddTab then
+		local MainTab = Window:AddTab("Main")
+		local ControlGroup = MainTab:AddLeftGroupbox("发包控制")
+		local FilterGroup = MainTab:AddRightGroupbox("筛选与动作")
+
+		StatusLabel = ControlGroup:AddLabel("队列: 0 | 已发包: 0 | 击杀同步: 0")
+
+		ControlGroup:AddToggle("AutoShoot", {
+			Text = "启用自动发包",
+			Default = Config.Enabled,
+			Callback = function(v: boolean)
+				Config.Enabled = v
+			end,
+		})
+
+		ControlGroup:AddSlider("ShotInterval", {
+			Text = "发包间隔 (s)",
+			Min = 0.05,
+			Max = 1.0,
+			Default = Config.ShotInterval,
+			Rounding = 2,
+			Callback = function(v: number)
+				Config.ShotInterval = v
+			end,
+		})
+
+		ControlGroup:AddSlider("RetrySameIdAfter", {
+			Text = "同 ID 重试冷却 (s)",
+			Min = 0.2,
+			Max = 5.0,
+			Default = Config.RetrySameIdAfter,
+			Rounding = 1,
+			Callback = function(v: number)
+				Config.RetrySameIdAfter = v
+			end,
+		})
+
+		ControlGroup:AddInput("WeaponSlot", {
+			Text = "武器槽位",
+			Default = Config.WeaponSlot,
+			Callback = function(v: string)
+				if v ~= "" then
+					Config.WeaponSlot = v
+				end
+			end,
+		})
+
+		FilterGroup:AddToggle("OnlyMyUserId", {
+			Text = "仅打 Only == 自己",
+			Default = Config.OnlyMyUserId,
+			Callback = function(v: boolean)
+				Config.OnlyMyUserId = v
+			end,
+		})
+
+		FilterGroup:AddButton("立即拉取 HerdList", function()
+			task.spawn(function()
+				syncStageList()
+				updateStatus()
+			end)
+		end)
+
+		FilterGroup:AddButton("清空队列与冷却", function()
+			table.clear(Queue)
+			table.clear(LastShotAt)
+			updateStatus()
+		end)
+	end
+end
+
+-- 4. 远端事件监听
+task.spawn(syncStageList)
+
+HerdSpawn.OnClientEvent:Connect(function(payload: any)
+	if type(payload) ~= "table" then
+		return
+	end
+	local id = tonumber(payload.Id)
+	if not id then
+		return
+	end
+	DeadIds[id] = nil
+	Cache[id] = payload
+
+	if payload.Mutation and Config.PriorityMutations[payload.Mutation] then
+		table.insert(Queue, 1, id)
+	else
+		enqueue(id)
+	end
+	updateStatus()
+end)
+
+SantaFlight.OnClientEvent:Connect(function(phase: any, items: any)
+	if (phase == "Drop" or phase == "Hit") and type(items) == "table" then
+		for _, item in pairs(items) do
+			if type(item) == "table" then
+				local id = tonumber(item.Id)
+				if id then
+					Cache[id]
