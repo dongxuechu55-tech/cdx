@@ -1,0 +1,519 @@
+-- =========================================================
+-- 僵尸农场自动脚本 (Obsidian UI)
+-- 已验证功能：教程 / 孵蛋 / 放置 / 出售 / 升级
+-- 暂未包含：自动买蛋、自动解锁新围栏（缺协议）
+-- =========================================================
+
+local repo = "https://raw.githubusercontent.com/oicx7154/Obisidian-Modded-/main/"
+local Library = loadstring(request({ Url = repo .. "Obsidian.lua" }).Body)()
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer = Players.LocalPlayer
+
+-- ============ 配置表（UI 会同步修改这里） ============
+local Config = {
+    AutoTutorial = true,
+    AutoIncubate = true,
+    IncubatorMax = 12,
+
+    AutoPlace = true,
+    PlaceMaxPerEnclosure = 5,
+
+    AutoSell = false,
+    SellThreshold = 500,      -- 估值低于此数的僵尸出售（Pants Lv1=123）
+
+    AutoUpgrade = false,
+    UpgradeCooldown = 2.0,    -- 秒，失败会延长
+    UpgradeFailCooldown = 20.0,
+    UseUpgradePriority = true,
+
+    -- 已实测的升级索引映射
+    UpgradeMap = {
+        [3] = { name = "MutationLuck",  enabled = true },
+        [4] = { name = "HatchSpeed",    enabled = true },
+        [5] = { name = "SizeLuck",      enabled = false },
+        [6] = { name = "ExtraHatchers", enabled = false },
+        [7] = { name = "RollSpeed",     enabled = true },
+    },
+    UpgradeOrder = { 4, 7, 3, 5, 6 }, -- 优先便宜的
+}
+
+-- ============ 远程事件 ============
+local PacketRemote, DataRemote
+pcall(function()
+    PacketRemote = ReplicatedStorage:WaitForChild("Packets", 10)
+        :WaitForChild("Packet", 10)
+        :WaitForChild("RemoteEvent", 10)
+    DataRemote = ReplicatedStorage:WaitForChild("Packages", 10)
+        :WaitForChild("DataServiceTyped", 10)
+        :WaitForChild("Networker", 10)
+        :WaitForChild("_remotes", 10)
+        :WaitForChild("DataService", 10)
+        :WaitForChild("RemoteEvent", 10)
+end)
+
+-- ============ 状态 ============
+local State = {
+    Coins = 0,
+    Networth = 0,
+    Tutorial = 0,
+    Inventory = {},
+    Incubators = {},
+    Enclosures = {},
+    Upgrades = {},
+    Index = {},
+    LastTutorialSent = -1,
+    UpgradeCd = {},       -- [idx] = os.clock() 到期时间
+    PendingUpgrade = nil, -- { idx, beforeCoins, beforeVal, t }
+    LastSellTime = 0,
+    LastPlaceTime = 0,
+    LastIncubateTime = 0,
+}
+
+-- ============ 底层发包工具 ============
+local function makeBuffer(bytes)
+    local b = buffer.create(#bytes)
+    for i = 1, #bytes do
+        buffer.writeu8(b, i - 1, bytes[i])
+    end
+    return b
+end
+
+local function sendPacket(bytes, extra)
+    if not PacketRemote then return end
+    if extra ~= nil then
+        PacketRemote:FireServer(makeBuffer(bytes), extra)
+    else
+        PacketRemote:FireServer(makeBuffer(bytes))
+    end
+end
+
+local function useItem(tool)
+    sendPacket({16}, {tool})
+    task.wait(0.08)
+    sendPacket({16}, {})
+end
+
+local function sellSelected()
+    sendPacket({20, 2})
+    task.wait(0.12)
+    sendPacket({16}, {})
+end
+
+local function getBackpackTools()
+    local bp = LocalPlayer:FindFirstChild("Backpack")
+    if not bp then return {} end
+    local out = {}
+    for _, c in ipairs(bp:GetChildren()) do
+        if c:IsA("Tool") or c:IsA("Model") then
+            table.insert(out, c)
+        end
+    end
+    return out
+end
+
+-- 蛋名集合（根据日志补充）
+local EGG_NAMES = {
+    Common = true, Basic = true, Void = true, Rocket = true,
+    Gem = true, Retro = true, Planet = true, Warrior = true,
+    Uncommon = true, Rare = true, Epic = true, Legendary = true,
+    Assassin = false, -- 僵尸，不是蛋
+}
+local function isEgg(name)
+    return EGG_NAMES[name] == true
+end
+
+-- 僵尸估值（日志实测 Pants Lv1 Size1 None = $123）
+local function estimateZombieValue(z)
+    local base = 123
+    local lv = tonumber(z.Level) or 1
+    local sz = tonumber(z.Size) or 1
+    local val = base * (1.8 ^ (lv - 1)) * sz
+    if z.Mutation and z.Mutation ~= "None" then
+        val = val * 2.5
+    end
+    if z.Hats and #z.Hats > 0 then
+        val = val * (1 + #z.Hats * 0.5)
+    end
+    return math.floor(val)
+end
+
+local function countTable(t)
+    local n = 0
+    for _ in pairs(t or {}) do n = n + 1 end
+    return n
+end
+
+local function getUnlockedEnclosures()
+    local list = {}
+    for id, enc in pairs(State.Enclosures or {}) do
+        if enc and enc.Unlocked then
+            table.insert(list, { id = tonumber(id) or id, data = enc })
+        end
+    end
+    table.sort(list, function(a, b) return tostring(a.id) < tostring(b.id) end)
+    return list
+end
+
+-- ============ 数据监听 ============
+if DataRemote then
+    DataRemote.OnClientEvent:Connect(function(action, path, value)
+        pcall(function()
+            if type(path) ~= "table" then return end
+            local key = path[1]
+            if key == "Coins" then
+                State.Coins = tonumber(value) or 0
+                -- 检查升级是否成功扣钱/加等级
+                if State.PendingUpgrade then
+                    local p = State.PendingUpgrade
+                    local idx = p.idx
+                    local upgName = Config.UpgradeMap[idx] and Config.UpgradeMap[idx].name
+                    local curVal = upgName and State.Upgrades[upgName] or nil
+                    local spent = p.beforeCoins - State.Coins
+                    if spent > 0 or (curVal and p.beforeVal and curVal > p.beforeVal) then
+                        State.UpgradeCd[idx] = os.clock() + Config.UpgradeCooldown
+                    else
+                        State.UpgradeCd[idx] = os.clock() + Config.UpgradeFailCooldown
+                    end
+                    State.PendingUpgrade = nil
+                end
+            elseif key == "Networth" then
+                State.Networth = tonumber(value) or 0
+            elseif key == "Tutorial" then
+                State.Tutorial = tonumber(value) or 0
+            elseif key == "Incubators" then
+                State.Incubators = value or {}
+            elseif key == "Enclosures" then
+                State.Enclosures = value or {}
+            elseif key == "Upgrades" then
+                State.Upgrades = value or {}
+            elseif key == "Index" then
+                State.Index = value or {}
+            elseif key == "Inventory" and action == "set" then
+                State.Inventory = value or {}
+            end
+        end)
+    end)
+end
+
+-- ============ 各自动化逻辑 ============
+
+-- 1. 自动教程
+local function doTutorial()
+    if not Config.AutoTutorial then return end
+    if State.Tutorial > State.LastTutorialSent then
+        State.LastTutorialSent = State.Tutorial
+        sendPacket({0, State.Tutorial})
+    end
+end
+
+-- 2. 自动孵蛋
+local function doIncubate()
+    if not Config.AutoIncubate then return end
+    local now = os.clock()
+    if now - State.LastIncubateTime < 0.4 then return end
+
+    local used = countTable(State.Incubators)
+    if used >= Config.IncubatorMax then return end
+
+    for _, tool in ipairs(getBackpackTools()) do
+        if isEgg(tool.Name) then
+            State.LastIncubateTime = now
+            useItem(tool)
+            return
+        end
+    end
+end
+
+-- 3. 自动选围栏并放置僵尸
+local function doPlaceZombies()
+    if not Config.AutoPlace then return end
+    local now = os.clock()
+    if now - State.LastPlaceTime < 0.5 then return end
+
+    local unlocked = getUnlockedEnclosures()
+    if #unlocked == 0 then return end
+
+    -- 找一个没满的围栏
+    local targetEnc = nil
+    for _, e in ipairs(unlocked) do
+        local count = e.data and e.data.Zombies and #e.data.Zombies or 0
+        if count < Config.PlaceMaxPerEnclosure then
+            targetEnc = e
+            break
+        end
+    end
+    if not targetEnc then return end
+
+    -- 找背包里的僵尸（非蛋）
+    local zombieTool = nil
+    for _, tool in ipairs(getBackpackTools()) do
+        if not isEgg(tool.Name) then
+            zombieTool = tool
+            break
+        end
+    end
+    if not zombieTool then return end
+
+    State.LastPlaceTime = now
+    -- 先选围栏，再放僵尸
+    sendPacket({18, tonumber(targetEnc.id) or 1})
+    task.wait(0.1)
+    useItem(zombieTool)
+end
+
+-- 4. 自动出售低价值僵尸
+local function doSellZombies()
+    if not Config.AutoSell then return end
+    local now = os.clock()
+    if now - State.LastSellTime < 1.5 then return end
+
+    for _, e in ipairs(getUnlockedEnclosures()) do
+        local enc = e.data
+        if enc and enc.Zombies then
+            for _, z in ipairs(enc.Zombies) do
+                local val = estimateZombieValue(z)
+                if val <= Config.SellThreshold then
+                    -- 在背包里找对应名字的 Tool
+                    for _, tool in ipairs(getBackpackTools()) do
+                        if tool.Name == z.ZombieID then
+                            State.LastSellTime = now
+                            sendPacket({16}, {tool}) -- 选中僵尸
+                            task.wait(0.15)
+                            sellSelected()
+                            return
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- 5. 自动升级
+local function buildUpgradePacket(idx, name)
+    local bytes = {54, idx, #name}
+    for i = 1, #name do
+        bytes[#bytes + 1] = string.byte(name, i)
+    end
+    return bytes
+end
+
+local function doUpgrade()
+    if not Config.AutoUpgrade then return end
+    if not State.Upgrades then return end
+    if State.PendingUpgrade then
+        if os.clock() - State.PendingUpgrade.t > 3 then
+            State.PendingUpgrade = nil
+        else
+            return
+        end
+    end
+
+    local now = os.clock()
+    local order = Config.UpgradeOrder
+    for _, idx in ipairs(order) do
+        local info = Config.UpgradeMap[idx]
+        if info and info.enabled then
+            local cd = State.UpgradeCd[idx] or 0
+            if now >= cd then
+                local name = info.name
+                State.PendingUpgrade = {
+                    idx = idx,
+                    beforeCoins = State.Coins,
+                    beforeVal = State.Upgrades[name],
+                    t = now,
+                }
+                sendPacket(buildUpgradePacket(idx, name))
+                return
+            end
+        end
+    end
+end
+
+-- ============ 主循环 ============
+local function step()
+    pcall(doTutorial)
+    pcall(doIncubate)
+    pcall(doPlaceZombies)
+    pcall(doSellZombies)
+    pcall(doUpgrade)
+end
+
+task.spawn(function()
+    while task.wait(0.5) do
+        step()
+    end
+end)
+
+-- ============ Obsidian UI ============
+local function safe(fn)
+    local ok, err = pcall(fn)
+    if not ok then warn("[UI]", err) end
+end
+
+local Window = Library:CreateWindow({
+    Title = "Zombie Farm Auto",
+    AutoShow = true,
+    TabPadding = 8,
+    MenuFadeTime = 0.2,
+})
+
+local MainTab = Window:AddTab("自动化")
+local UpgradeTab = Window:AddTab("升级设置")
+local StatusTab = Window:AddTab("状态")
+
+-- ---- 主功能 ----
+local MainLeft = MainTab:AddLeftGroupbox("基础功能")
+safe(function()
+    MainLeft:AddToggle("AutoTutorial", {
+        Text = "自动推进教程",
+        Default = Config.AutoTutorial,
+        Callback = function(v) Config.AutoTutorial = v end,
+    })
+end)
+safe(function()
+    MainLeft:AddToggle("AutoIncubate", {
+        Text = "自动孵化蛋",
+        Default = Config.AutoIncubate,
+        Callback = function(v) Config.AutoIncubate = v end,
+    })
+end)
+safe(function()
+    MainLeft:AddSlider("IncubatorMax", {
+        Text = "孵化器最大占用",
+        Default = Config.IncubatorMax,
+        Min = 1, Max = 20, Rounding = 0,
+        Callback = function(v) Config.IncubatorMax = v end,
+    })
+end)
+safe(function()
+    MainLeft:AddToggle("AutoPlace", {
+        Text = "自动放置僵尸到围栏",
+        Default = Config.AutoPlace,
+        Callback = function(v) Config.AutoPlace = v end,
+    })
+end)
+safe(function()
+    MainLeft:AddSlider("PlaceMax", {
+        Text = "每个围栏最多放几只",
+        Default = Config.PlaceMaxPerEnclosure,
+        Min = 1, Max = 10, Rounding = 0,
+        Callback = function(v) Config.PlaceMaxPerEnclosure = v end,
+    })
+end)
+
+local MainRight = MainTab:AddRightGroupbox("出售 / 升级")
+safe(function()
+    MainRight:AddToggle("AutoSell", {
+        Text = "自动出售低价值僵尸",
+        Default = Config.AutoSell,
+        Callback = function(v) Config.AutoSell = v end,
+    })
+end)
+safe(function()
+    MainRight:AddSlider("SellThreshold", {
+        Text = "出售阈值 (低于此估值卖)",
+        Default = Config.SellThreshold,
+        Min = 0, Max = 50000, Rounding = 0,
+        Callback = function(v) Config.SellThreshold = v end,
+    })
+end)
+safe(function()
+    MainRight:AddToggle("AutoUpgrade", {
+        Text = "自动升级 (消耗金币)",
+        Default = Config.AutoUpgrade,
+        Callback = function(v) Config.AutoUpgrade = v end,
+    })
+end)
+safe(function()
+    MainRight:AddSlider("UpgradeCd", {
+        Text = "升级间隔 (秒)",
+        Default = Config.UpgradeCooldown,
+        Min = 0.5, Max = 10, Rounding = 1,
+        Callback = function(v) Config.UpgradeCooldown = v end,
+    })
+end)
+safe(function()
+    MainRight:AddLabel("暂未实现：自动买蛋 / 购买新围栏")
+end)
+
+-- ---- 升级项开关 ----
+local UpgLeft = UpgradeTab:AddLeftGroupbox("已实测升级项")
+safe(function()
+    UpgLeft:AddToggle("Upg_MutationLuck", {
+        Text = "3 - MutationLuck",
+        Default = Config.UpgradeMap[3].enabled,
+        Callback = function(v) Config.UpgradeMap[3].enabled = v end,
+    })
+end)
+safe(function()
+    UpgLeft:AddToggle("Upg_HatchSpeed", {
+        Text = "4 - HatchSpeed",
+        Default = Config.UpgradeMap[4].enabled,
+        Callback = function(v) Config.UpgradeMap[4].enabled = v end,
+    })
+end)
+safe(function()
+    UpgLeft:AddToggle("Upg_RollSpeed", {
+        Text = "7 - RollSpeed",
+        Default = Config.UpgradeMap[7].enabled,
+        Callback = function(v) Config.UpgradeMap[7].enabled = v end,
+    })
+end)
+
+local UpgRight = UpgradeTab:AddRightGroupbox("其他升级项")
+safe(function()
+    UpgRight:AddToggle("Upg_SizeLuck", {
+        Text = "5 - SizeLuck (较贵)",
+        Default = Config.UpgradeMap[5].enabled,
+        Callback = function(v) Config.UpgradeMap[5].enabled = v end,
+    })
+end)
+safe(function()
+    UpgRight:AddToggle("Upg_ExtraHatchers", {
+        Text = "6 - ExtraHatchers (极贵)",
+        Default = Config.UpgradeMap[6].enabled,
+        Callback = function(v) Config.UpgradeMap[6].enabled = v end,
+    })
+end)
+safe(function()
+    UpgRight:AddLabel("索引 1/2/8 未实测，暂不提供")
+end)
+
+-- ---- 状态显示 ----
+local StLeft = StatusTab:AddLeftGroupbox("实时数据")
+local lbl
+safe(function()
+    lbl = StLeft:AddLabel("等待数据...")
+end)
+
+task.spawn(function()
+    while task.wait(1) do
+        pcall(function()
+            if lbl then
+                local encCount = #getUnlockedEnclosures()
+                local incCount = countTable(State.Incubators)
+                local upgText = ""
+                if State.Upgrades then
+                    upgText = string.format("Hatch:%s Size:%s ExtraH:%s",
+                        tostring(State.Upgrades.HatchSpeed or "?"),
+                        tostring(State.Upgrades.SizeLuck or "?"),
+                        tostring(State.Upgrades.ExtraHatchers or "?"))
+                end
+                lbl:SetText(string.format(
+                    "金币: %s | 净值: %s\n教程: %s | 已解锁围栏: %s\n孵化中: %s\n%s",
+                    tostring(State.Coins),
+                    tostring(State.Networth),
+                    tostring(State.Tutorial),
+                    tostring(encCount),
+                    tostring(incCount),
+                    upgText
+                ))
+            end
+        end)
+    end
+end)
+
+print("[ZombieFarm] 已加载，使用 Obsidian 面板控制")
